@@ -184,6 +184,11 @@ class MainWindow(FluentWindow):
         self.shortcut_toggle_terminal = QShortcut(QKeySequence("Ctrl+J"), self)
         self.shortcut_toggle_terminal.activated.connect(self.toggle_terminal)
 
+        # 执行选中代码/当前行 (Ctrl+Enter)
+        self.shortcut_exec_line = QShortcut(QKeySequence("Ctrl+Return"), self)
+        self.shortcut_exec_line.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.shortcut_exec_line.activated.connect(self.execute_selection_or_line)
+
     def on_terminal_tab_changed(self, index):
         """当终端标签页切换时，更新当前活跃的终端引用"""
         if index != -1:
@@ -623,6 +628,114 @@ class MainWindow(FluentWindow):
         QTimer.singleShot(100, lambda: self.terminal.start_process())
         
         # 如果是临时文件，运行结束后删除
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except:
+                pass
+
+    def execute_selection_or_line(self):
+        """执行选中的代码或光标所在行，在终端显示结果"""
+        index = self.editor_tabs.currentIndex()
+        if index == -1:
+            return
+
+        editor = self.editor_tabs.widget(index)
+
+        # 获取要执行的代码：有选中则用选中内容，否则用当前行
+        if editor.hasSelectedText():
+            code = editor.selectedText()
+        else:
+            line_num, _ = editor.getCursorPosition()
+            code = editor.text(line_num).rstrip()
+
+        if not code.strip():
+            return
+
+        self.ensure_terminal_created()
+
+        # 确保终端可见
+        if self.terminal_container.isHidden():
+            self.terminal_container.show()
+
+        lines = code.split('\n')
+        if len(lines) == 1:
+            # 单行代码直接发送到 REPL
+            terminal = self.terminal
+            line_num, _ = editor.getCursorPosition()
+            display_code = editor.selectedText() if editor.hasSelectedText() else editor.text(line_num).rstrip()
+            terminal.append_output(f"\n>>> {display_code}\n")
+            terminal.last_pos = terminal.length()
+            # 如果 REPL 进程没在运行，先启动
+            if terminal.process is None or terminal.process.state() == QProcess.ProcessState.NotRunning:
+                terminal.start_process()
+                QTimer.singleShot(300, lambda: terminal.process.write(code.encode("utf-8") + b"\n"))
+            else:
+                terminal.process.write(code.encode("utf-8") + b"\n")
+        else:
+            # 多行代码作为独立子进程运行，支持 input() 正常交互
+            self._run_code_as_subprocess(code)
+
+    def _run_code_as_subprocess(self, code):
+        """将多行代码作为独立子进程运行，支持 input() 交互"""
+        import tempfile
+
+        try:
+            temp = tempfile.NamedTemporaryFile(delete=False, suffix='.py', mode='w', encoding='utf-8')
+            temp.write(code)
+            temp.close()
+            script_path = temp.name
+        except Exception as e:
+            self.terminal.append(f"Error creating temp file: {e}")
+            return
+
+        self.terminal.stop_interpreter()
+        self.terminal.clear_shell(start_repl=False)
+
+        self.terminal.append_output("> Running selected code...\n")
+
+        from src.core.interpreter import InterpreterManager
+        interpreter = InterpreterManager.get_interpreter()
+        if not interpreter:
+            self.terminal.append("Error: No Python interpreter configured.")
+            return
+
+        # 停止已有进程
+        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+            try:
+                self.process.terminate()
+                if not self.process.waitForFinished(1000):
+                    self.process.kill()
+                    self.process.waitForFinished(500)
+            except RuntimeError:
+                pass
+
+        self.process = QProcess()
+        self.terminal.set_active_process(self.process)
+
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUTF8", "1")
+        self.process.setProcessEnvironment(env)
+
+        self.process.readyReadStandardOutput.connect(self.handle_stdout)
+        self.process.readyReadStandardError.connect(self.handle_stderr)
+
+        self.process.finished.connect(lambda: self._exec_finished(script_path))
+
+        self.process.start(interpreter, ['-u', script_path])
+
+    def _exec_finished(self, temp_path):
+        """子进程执行完毕后的清理"""
+        try:
+            if self.process:
+                exit_code = self.process.exitCode()
+                self.terminal.append_output(f"\n> Process finished with exit code {exit_code}\n")
+        except RuntimeError:
+            pass
+
+        self.terminal.set_active_process(None)
+        QTimer.singleShot(100, lambda: self.terminal.start_process())
+
         if temp_path and os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
